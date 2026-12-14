@@ -1,0 +1,66 @@
+name: LiveContainer foreground build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: lc-foreground
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.event.repository.visibility == 'public' && github.actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 22
+    env:
+      LC_SHA: b0f53e8934df325970e9b6ff52932a43b585c424
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify exact runner and official inputs
+        run: |
+          set -euo pipefail
+          test "$(xcodebuild -version | head -1)" = "Xcode 27.2"
+          git clone --no-checkout https://github.com/LiveContainer/LiveContainer.git lc
+          cd lc
+          git checkout --detach "$LC_SHA"
+          test "$(git rev-parse HEAD)" = "$LC_SHA"
+          git submodule update --init --recursive
+          test "$(git -C litehook rev-parse HEAD)" = a7e9f599d7f0b3d77008ad62bf10cb10dab6eca9
+          echo 'e228cdc3eac0d470b4a63a7711eb5cdb0756da3918c3f6124f27bd1532c73fd4  .github/workflows/build.yml' | shasum -a 256 -c -
+          git apply --check --whitespace=error ../foreground.patch
+          git apply --whitespace=error ../foreground.patch
+          git diff --check
+          git apply -R --check ../foreground.patch
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 https://github.com/krzyzanowskim/OpenSSL/releases/download/3.6.5000/OpenSSL.xcframework.zip -o ssl.zip
+          echo 'f50188506490c643715489217d32e458d06cee5579399ff616f0ce2038169fea  ssl.zip' | shasum -a 256 -c -
+          unzip -q ssl.zip
+          mv OpenSSL.xcframework Dependencies/OpenSSL.xcframework
+      - name: Archive using the upstream iPhoneOS release scheme
+        working-directory: lc
+        run: |
+          set -euo pipefail
+          xcodebuild archive -archivePath "$RUNNER_TEMP/archive" -scheme LiveContainer -project LiveContainer.xcodeproj -sdk iphoneos -arch arm64 -configuration Release -quiet
+          fw="$RUNNER_TEMP/archive.xcarchive/Products/Applications/LiveContainer.app/Frameworks/LiveContainerSwiftUI.framework/LiveContainerSwiftUI"
+          xcrun lipo -verify_arch arm64 "$fw"
+          mkdir "$GITHUB_WORKSPACE/out"
+          cp "$fw" "$GITHUB_WORKSPACE/out/LiveContainerSwiftUI"
+      - name: Fetch matching upstream artifacts only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in 14640972615 14639883387; do
+            gh api "repos/LiveContainer/LiveContainer/actions/artifacts/$id/zip" > "$id.zip" || echo 'Official archive fetch unavailable; assemble locally using the same verified upstream inputs.'
+          done
+      - name: Verify and assemble unsigned candidates
+        run: python3 -I assemble.py
+      - name: Store only verified output for one day
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: foreground-3.8.14
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          path: out/

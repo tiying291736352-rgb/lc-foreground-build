@@ -1,0 +1,136 @@
+--- a/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
++++ b/LiveContainerSwiftUI/MultitaskSupport/MultitaskManager.swift
+@@ -4,6 +4,90 @@
+ //
+ //  Created by s s on 2026/3/20.
+ //
++
++import UIKit
++import Combine
++import CryptoKit
++
++// AGPL-3.0. Local, explicit opt-in per LC installation folder and data container.
++// No identifiers leave the device, no timers, no job/activity callbacks.
++@MainActor @objc(LCForegroundDisplay) final class LCForegroundDisplay: NSObject, ObservableObject {
++    static let shared = LCForegroundDisplay()
++    private let storageKey = "LC.ForegroundDisplay.local.v2"
++    @Published private var allowed: Set<String> = Set(
++        UserDefaults.standard.stringArray(forKey: "LC.ForegroundDisplay.local.v2") ?? [])
++    private let clients = NSMapTable<UIViewController, NSString>.weakToStrongObjects()
++    private var wroteFlag = false
++    private var closing = false
++    static func key(_ folder: String?, _ uuid: String?) -> String? {
++        guard let folder = folder, !folder.isEmpty, let uuid = uuid, !uuid.isEmpty else { return nil }
++        let bytes = Data((folder + "|" + uuid).utf8)
++        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
++    }
++    func enabled(_ key: String) -> Bool { allowed.contains(key) }
++    func set(_ key: String, _ enable: Bool) {
++        if enable { allowed.insert(key) } else { allowed.remove(key) }
++        UserDefaults.standard.set(allowed.sorted(), forKey: storageKey)
++        refresh()
++    }
++    private override init() {
++        super.init()
++        let bus = NotificationCenter.default
++        for name in [UIApplication.didBecomeActiveNotification,
++                     UIApplication.willEnterForegroundNotification,
++                     UIScene.didActivateNotification, UIScene.didDisconnectNotification,
++                     UIScene.didEnterBackgroundNotification, UIWindow.didBecomeKeyNotification,
++                     UIApplication.protectedDataDidBecomeAvailableNotification] {
++            bus.addObserver(self, selector: #selector(schedule(_:)), name: name, object: nil)
++        }
++        for name in [UIApplication.didEnterBackgroundNotification,
++                     UIApplication.protectedDataWillBecomeUnavailableNotification] {
++            bus.addObserver(self, selector: #selector(stop(_:)), name: name, object: nil)
++        }
++    }
++    @objc(attach:folder:container:) static func attach(_ c: UIViewController,
++                                                      folder: String?, container: String?) {
++        guard let id = key(folder, container) else { return }
++        shared.clients.setObject(id as NSString, forKey: c)
++        shared.refresh()
++    }
++    @objc(detach:) static func detach(_ c: UIViewController) {
++        shared.clients.removeObject(forKey: c)
++        shared.refresh()
++    }
++    @objc private func schedule(_ note: Notification) {
++        if note.name == UIApplication.protectedDataDidBecomeAvailableNotification { closing = false }
++        DispatchQueue.main.async { self.refresh() }
++    }
++    @objc private func stop(_ note: Notification) {
++        if note.name == UIApplication.protectedDataWillBecomeUnavailableNotification { closing = true }
++        releaseIfOwned()
++    }
++    private func releaseIfOwned() {
++        guard wroteFlag else { return }
++        UIApplication.shared.isIdleTimerDisabled = false
++        wroteFlag = false
++    }
++    private func refresh() {
++        let app = UIApplication.shared
++        let keys = clients.keyEnumerator().allObjects.compactMap { $0 as? UIViewController }
++        let requested = keys.contains { c in
++            guard let k = clients.object(forKey: c) else { return false }
++            return allowed.contains(k as String)
++        }
++        guard requested, !closing, app.isProtectedDataAvailable,
++              app.applicationState != .background else { releaseIfOwned(); return }
++        let states = app.connectedScenes.compactMap { ($0 as? UIWindowScene)?.activationState }
++        let active = states.contains(.foregroundActive)
++        guard active || (wroteFlag && states.contains(.foregroundInactive)) else {
++            releaseIfOwned(); return
++        }
++        if active && !app.isIdleTimerDisabled {
++            app.isIdleTimerDisabled = true
++            wroteFlag = true
++        }
++    }
++}
+ 
+ enum MultitaskMode : Int {
+     case virtualWindow = 0
+--- a/LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m
++++ b/LiveContainerSwiftUI/MultitaskSupport/AppSceneViewController.m
+@@ -220,6 +220,9 @@
+         [self.contentView addSubview:self.presenter.presentationView];
+     }
+     [self.view addSubview:_contentView];
++    if (!self.isAppTerminationCleanUpCalled) {
++        [LCForegroundDisplay attach:self folder:self.bundleId container:self.dataUUID];
++    }
+     
+     // If we have a staging URL scheme, pass it now
+     NSString *launchUrl = [NSUserDefaults.standardUserDefaults stringForKey:@"launchAppUrlScheme"];
+@@ -359,6 +362,7 @@
+         }
+         self.presenter = nil;
+         
++        [LCForegroundDisplay detach:self];
+         [self.delegate appSceneVCAppDidExit:self];
+         [MultitaskManager unregisterMultitaskContainerWithContainer:self.dataUUID];
+     });
+--- a/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/AppSettings/LCAppSettingsView.swift
+@@ -24,6 +24,7 @@
+     
+     private var appInfo : LCAppInfo
+     
++    @ObservedObject private var display = LCForegroundDisplay.shared
+     @ObservedObject private var model : LCAppModel
+     
+ 
+@@ -62,6 +63,12 @@
+                     TextField("lc.appSettings.remarkPlaceholder".loc, text: $model.uiRemark)
+                         .foregroundColor(.gray)
+                         .multilineTextAlignment(.trailing)
++                }
++                if let key = LCForegroundDisplay.key(appInfo.relativeBundlePath, model.uiSelectedContainer?.folderName) {
++                    Toggle("宿主前台始终常亮 / Keep host awake", isOn: Binding(
++                        get: { display.enabled(key) }, set: { display.set(key, $0) }))
++                    Text("仅此数据容器在多任务中运行时有效，包括最小化和切换窗口。宿主退出前台或此实例结束后释放。")
++                        .font(.footnote).foregroundColor(.secondary)
+                 }
+                 if !model.uiIsShared {
+                     Menu {
